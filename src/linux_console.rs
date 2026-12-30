@@ -27,7 +27,7 @@ type Request = std::ffi::c_ulong;
 unsafe extern "C" {
     fn ioctl(fd: i32, request: Request, ...) -> i32;
     fn poll(fds: *mut PollFd, count: usize, timeout: i32) -> i32;
-    fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
+    fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
 }
 
 const TCGETS: Request = 0x5401;
@@ -71,9 +71,9 @@ impl Drop for Console {
 }
 
 fn byte() -> io::Result<u8> {
-    let mut value = 0;
+    let mut value = 0u8;
     // Read one byte without buffering subsequent bytes away from poll().
-    match unsafe { read(0, &mut value, 1) } {
+    match unsafe { read(0, (&mut value as *mut u8).cast(), 1) } {
         1 => Ok(value),
         0 => Err(io::Error::other("Input terminal terputus")),
         _ => Err(io::Error::last_os_error()),
