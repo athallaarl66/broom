@@ -1,0 +1,12 @@
+[package]
+name = "broom"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[[bin]]
+name = "broom"
+path = "src/main.rs"
+
+[profile.release]
+strip = "symbols"
