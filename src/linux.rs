@@ -91,6 +91,14 @@ pub(super) fn process_names() -> io::Result<Vec<String>> {
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            // Protected processes (agents, keyrings) hide `exe` but not `comm`.
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                match fs::read_to_string(entry.path().join("comm")) {
+                    Ok(name) => names.push(name.trim_end().to_owned()),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                }
+            }
             Err(e) => return Err(e),
         }
     }
