@@ -1,15 +1,44 @@
 # Broom
 
+[![CI](https://github.com/athallaarl66/broom/actions/workflows/ci.yml/badge.svg)](https://github.com/athallaarl66/broom/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/athallaarl66/broom?include_prereleases)](https://github.com/athallaarl66/broom/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+Free up disk space from your terminal. Broom is a portable cleaner for caches
+and temporary files on Windows and Linux.
+
+**[Download for Windows or Linux](https://github.com/athallaarl66/broom/releases)**
+
+```text
+   ___ ___  ___  ___  __  __   Cache Windows / Offline
+  | _ ) _ \/ _ \/ _ \|  \/  |
+  | _ \   / (_) | (_) | |\/| |
+  |___/_|_\\___/ \___/|_|  |_|
+  C [#######-] 21.1 GB sisa, sampah 5.6 GB
+  D [######--] 58.6 GB sisa, sampah 6.3 MB
+        Cache                         Ukuran   Status
+  > [x] Go build                      4.1 GB   Siap       ##########
+    [x] Edge JS                     178.3 MB   Siap       #
+     -  npm                           1.0 GB   Dipakai    ###
+    [ ] Temp                         22.1 MB   Cek dulu   #
+```
+
+*Example screen. The menu is in Indonesian.*
+
+- See how much each cache takes before deleting anything
+- Press D to list the largest files in a row
+- Risky rows are never selected in bulk and need a stronger confirmation
+- One small binary, no installer, no third-party crates, no network requests
+
 Broom is the Windows and Linux version of [Sapu](https://github.com/wafieabiyya/sapu).
 Wafie Abiyya created Sapu for macOS; Athalla Arli created Broom for Windows and Linux.
 Sapu's original copyright notice and MIT license are preserved in [LICENSE](LICENSE).
 
 Broom scans 15 locations on Windows and seven on Linux: app and developer
 caches, temporary files, crash dumps, thumbnails and, on Windows, the Recycle
-Bin on C: and D:. It asks before deleting anything. It uses
-the Rust standard library and native OS APIs, with no third-party crates or
-network requests. The original Go version of Sapu runs on macOS and has a
-different feature set.
+Bin on C: and D:. It asks before deleting anything. It uses the Rust standard
+library and native OS APIs. The original Go version of Sapu runs on macOS and
+has a different feature set.
 
 ## Portable installation
 
