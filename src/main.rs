@@ -5,6 +5,8 @@ use std::env;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 
+#[cfg(windows)]
+mod drive;
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
 mod platform;
@@ -27,6 +29,7 @@ mod platform {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
     use std::path::{Component, Path, PathBuf, Prefix};
+    use std::time::{Duration, SystemTime};
 
     pub(super) const HOME: &str = "USERPROFILE";
 
@@ -118,6 +121,38 @@ mod platform {
             relative: r"AppData\Local\BraveSoftware\Brave-Browser\User Data\Default\Code Cache\js",
             process: "brave.exe",
         },
+        // Temporary files: no owning process, see `lenient` and `sweep`.
+        Item {
+            id: "temp",
+            label: "Temp",
+            relative: r"AppData\Local\Temp",
+            process: "",
+        },
+        Item {
+            id: "crash-dumps",
+            label: "CrashDump",
+            relative: r"AppData\Local\CrashDumps",
+            process: "",
+        },
+        Item {
+            id: "thumbnails",
+            label: "Thumbnail",
+            relative: r"AppData\Local\Microsoft\Windows\Explorer",
+            process: "",
+        },
+        // Recycle Bins are emptied through the Windows API, never walked.
+        Item {
+            id: "bin-c",
+            label: "Sampah C",
+            relative: r"C:\$Recycle.Bin",
+            process: "",
+        },
+        Item {
+            id: "bin-d",
+            label: "Sampah D",
+            relative: r"D:\$Recycle.Bin",
+            process: "",
+        },
     ];
 
     pub(super) struct Cache {
@@ -136,7 +171,31 @@ mod platform {
         }
 
         pub(super) fn walk(&self, delete: bool) -> io::Result<u64> {
-            walk(&self.path, delete, 0)
+            walk(&self.path, delete, 0, &mut |_, _| {})
+        }
+
+        // Visits the files a cleanup would delete, without deleting them.
+        pub(super) fn list(
+            &self,
+            thumbnails: Option<bool>,
+            seen: &mut dyn FnMut(&Path, &fs::Metadata),
+        ) -> io::Result<()> {
+            match thumbnails {
+                Some(thumbnails) => {
+                    let cutoff = SystemTime::now() - STALE_AGE;
+                    sweep(&self.path, thumbnails, cutoff, false, 0, seen)?;
+                }
+                None => {
+                    walk(&self.path, false, 0, seen)?;
+                }
+            }
+            Ok(())
+        }
+
+        // For folders other programs keep using: returns (bytes, skipped entries).
+        pub(super) fn sweep(&self, thumbnails: bool, delete: bool) -> io::Result<(u64, u64)> {
+            let cutoff = SystemTime::now() - STALE_AGE;
+            sweep(&self.path, thumbnails, cutoff, delete, 0, &mut |_, _| {})
         }
     }
 
@@ -196,7 +255,12 @@ mod platform {
     }
 
     // A reparse point is never followed or removed. Errors stop the current item.
-    fn walk(path: &Path, delete: bool, depth: usize) -> io::Result<u64> {
+    fn walk(
+        path: &Path,
+        delete: bool,
+        depth: usize,
+        seen: &mut dyn FnMut(&Path, &fs::Metadata),
+    ) -> io::Result<u64> {
         if depth > super::MAX_DEPTH {
             return Err(io::Error::other("Folder cache terlalu dalam"));
         }
@@ -210,13 +274,14 @@ mod platform {
             }
             if metadata.is_dir() {
                 let handle = lock_dir(&child)?;
-                size = size.saturating_add(walk(&child, delete, depth + 1)?);
+                size = size.saturating_add(walk(&child, delete, depth + 1, seen)?);
                 drop(handle);
                 if delete {
                     fs::remove_dir(&child)?;
                 }
             } else if metadata.is_file() {
                 size = size.saturating_add(metadata.len());
+                seen(&child, &metadata);
                 if delete {
                     fs::remove_file(&child)?;
                 }
@@ -225,6 +290,79 @@ mod platform {
             }
         }
         Ok(size)
+    }
+
+    const STALE_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+    // Creation time counts too: extracted files keep their old modification time.
+    fn is_old(metadata: &fs::Metadata, cutoff: SystemTime) -> bool {
+        let before = |time: io::Result<SystemTime>| time.is_ok_and(|time| time < cutoff);
+        before(metadata.modified()) && before(metadata.created())
+    }
+
+    // Links are never followed or removed. A failing entry is counted and skipped.
+    fn sweep(
+        path: &Path,
+        thumbnails: bool,
+        cutoff: SystemTime,
+        delete: bool,
+        depth: usize,
+        seen: &mut dyn FnMut(&Path, &fs::Metadata),
+    ) -> io::Result<(u64, u64)> {
+        let (mut bytes, mut skipped) = (0u64, 0u64);
+        for entry in fs::read_dir(path)? {
+            let Ok(entry) = entry else {
+                skipped += 1;
+                continue;
+            };
+            let child = entry.path();
+            let Ok(metadata) = fs::symlink_metadata(&child) else {
+                skipped += 1;
+                continue;
+            };
+            if metadata.file_attributes() & REPARSE_POINT != 0 {
+                skipped += 1;
+            } else if metadata.is_dir() {
+                if thumbnails {
+                    continue;
+                }
+                if depth >= super::MAX_DEPTH {
+                    skipped += 1;
+                    continue;
+                }
+                let was_old = is_old(&metadata, cutoff);
+                let inner = lock_dir(&child)
+                    .and_then(|_handle| sweep(&child, thumbnails, cutoff, delete, depth + 1, seen));
+                match inner {
+                    Ok((inner_bytes, inner_skipped)) => {
+                        bytes = bytes.saturating_add(inner_bytes);
+                        skipped += inner_skipped;
+                        // Fails harmlessly while the directory still has files.
+                        if delete && was_old {
+                            let _ = fs::remove_dir(&child);
+                        }
+                    }
+                    Err(_) => skipped += 1,
+                }
+            } else {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                let wanted = if thumbnails {
+                    name.starts_with("thumbcache_") && name.ends_with(".db")
+                } else {
+                    is_old(&metadata, cutoff)
+                };
+                if !wanted {
+                    continue;
+                }
+                if delete && fs::remove_file(&child).is_err() {
+                    skipped += 1;
+                    continue;
+                }
+                seen(&child, &metadata);
+                bytes = bytes.saturating_add(metadata.len());
+            }
+        }
+        Ok((bytes, skipped))
     }
 
     pub(super) fn process_names() -> io::Result<Vec<String>> {
@@ -305,6 +443,101 @@ enum Status {
     Unreadable(String),
 }
 
+// Temporary folders change constantly and hold locked files, so they are swept.
+fn lenient(item: &Item) -> bool {
+    cfg!(windows) && matches!(item.id, "temp" | "crash-dumps" | "thumbnails")
+}
+
+fn is_bin(item: &Item) -> bool {
+    cfg!(windows) && item.id.starts_with("bin-")
+}
+
+// These may hold something the user still wants, so they are never selected in bulk.
+fn needs_check(item: &Item) -> bool {
+    is_bin(item) || matches!(item.id, "temp" | "crash-dumps")
+}
+
+struct Found {
+    name: String,
+    size: u64,
+    days: u64,
+}
+
+// The files a cleanup would delete, largest first. Recycle Bins are not listed.
+fn list_files(home: &Path, item: &Item) -> io::Result<Vec<Found>> {
+    let cache = Cache::open(home, item.relative)?;
+    let folder = home.join(item.relative);
+    let mut found = Vec::new();
+    let mut seen = |path: &Path, metadata: &std::fs::Metadata| {
+        let age = metadata.modified().ok().and_then(|t| t.elapsed().ok());
+        let name = path
+            .strip_prefix(&folder)
+            .ok()
+            .or_else(|| path.file_name().map(Path::new))
+            .unwrap_or(path);
+        found.push(Found {
+            name: name.to_string_lossy().into_owned(),
+            size: metadata.len(),
+            days: age.map_or(0, |age| age.as_secs() / 86400),
+        });
+    };
+    #[cfg(windows)]
+    cache.list(lenient(item).then(|| item.id == "thumbnails"), &mut seen)?;
+    #[cfg(not(windows))]
+    cache.list(&mut seen)?;
+    found.sort_by_key(|file| std::cmp::Reverse(file.size));
+    Ok(found)
+}
+
+// Free space and reclaimable bytes for C: and D:.
+fn drive_summary(home: &Path, rows: &[Row]) -> String {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut text = String::new();
+    #[cfg(windows)]
+    for letter in ['C', 'D'] {
+        let root = format!("{letter}:\\");
+        let Some((free, total)) = drive::space(&root) else {
+            continue;
+        };
+        let junk = ITEMS
+            .iter()
+            .zip(rows)
+            .filter(|(item, row)| {
+                let path = if is_bin(item) {
+                    Path::new(item.relative)
+                } else {
+                    home
+                };
+                path.to_string_lossy().starts_with(letter)
+                    && matches!(row.status, Status::Ready | Status::Busy)
+            })
+            .filter_map(|(_, row)| row.size)
+            .fold(0, u64::saturating_add);
+        // The bar shows how full the drive is.
+        let used = ((total - free) as f64 / total.max(1) as f64 * 8.0).round() as usize;
+        text.push_str(&format!(
+            "  {letter} [{:-<8}] {} sisa, sampah {}\n",
+            "#".repeat(used.min(8)),
+            tui::size_label(free),
+            tui::size_label(junk)
+        ));
+    }
+    #[cfg(not(windows))]
+    let _ = (home, rows);
+    text
+}
+
+// Returns (bytes, skipped entries).
+fn measure(cache: &Cache, item: &Item, delete: bool) -> io::Result<(u64, u64)> {
+    #[cfg(windows)]
+    if lenient(item) {
+        return cache.sweep(item.id == "thumbnails", delete);
+    }
+    #[cfg(not(windows))]
+    let _ = item;
+    Ok((cache.walk(delete)?, 0))
+}
+
 struct Row {
     size: Option<u64>,
     status: Status,
@@ -316,7 +549,13 @@ impl Row {
             Status::Ready if item.id == "npm" => {
                 "npm mungkin perlu internet saat instal ulang.".into()
             }
+            Status::Ready if lenient(item) && item.id != "thumbnails" => {
+                "Hanya file >7 hari; yang dipakai dilewati.".into()
+            }
             Status::Ready => "Siap dibersihkan".into(),
+            Status::Empty if lenient(item) && item.id != "thumbnails" => {
+                "Tidak ada file berumur >7 hari.".into()
+            }
             Status::Empty => "Kosong".into(),
             Status::Missing => "Folder tidak ditemukan".into(),
             Status::Busy => format!("Tutup {} lalu pindai ulang.", item.process),
@@ -330,17 +569,12 @@ fn scan_with_processes(home: &Path, processes: &io::Result<Vec<String>>) -> Vec<
     ITEMS
         .iter()
         .map(|item| {
-            let size = match Cache::open(home, item.relative) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Row {
-                        size: None,
-                        status: Status::Missing,
-                    };
-                }
-                Err(error) => Err(error),
-                Ok(cache) => cache.walk(false),
-            };
+            let size = current_size(home, item);
             match size {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Row {
+                    size: None,
+                    status: Status::Missing,
+                },
                 Err(error) => Row {
                     size: None,
                     status: Status::Unreadable(error.to_string()),
@@ -359,17 +593,36 @@ fn scan_with_processes(home: &Path, processes: &io::Result<Vec<String>>) -> Vec<
         .collect()
 }
 
+fn current_size(home: &Path, item: &Item) -> io::Result<u64> {
+    #[cfg(windows)]
+    if is_bin(item) {
+        return drive::bin_size(&item.relative[..3]);
+    }
+    let cache = Cache::open(home, item.relative)?;
+    measure(&cache, item, false).map(|(bytes, _)| bytes)
+}
+
 fn scan(home: &Path) -> Vec<Row> {
     scan_with_processes(home, &process_names())
 }
 
-fn clean_item(home: &Path, item: &Item, row: &Row) -> io::Result<u64> {
+fn clean_item(home: &Path, item: &Item, row: &Row) -> io::Result<(u64, u64)> {
     if row.status != Status::Ready {
         return Err(io::Error::other("Cache tidak siap"));
     }
+    #[cfg(windows)]
+    if is_bin(item) {
+        let root = &item.relative[..3];
+        let bytes = drive::bin_size(root)?;
+        if Some(bytes) != row.size {
+            return Err(io::Error::other("Ukuran berubah. Pindai ulang."));
+        }
+        drive::empty_bin(root)?;
+        return Ok((bytes, 0));
+    }
     let cache = Cache::open(home, item.relative)?;
-    let bytes = cache.walk(false)?;
-    if bytes == 0 || Some(bytes) != row.size {
+    let (bytes, _) = measure(&cache, item, false)?;
+    if bytes == 0 || (!lenient(item) && Some(bytes) != row.size) {
         return Err(io::Error::other("Ukuran berubah. Pindai ulang."));
     }
     // Check after the potentially long preflight, immediately before deleting.
@@ -377,8 +630,7 @@ fn clean_item(home: &Path, item: &Item, row: &Row) -> io::Result<u64> {
     if running(&names, item.process) {
         return Err(io::Error::other(format!("{} masih berjalan", item.process)));
     }
-    cache
-        .walk(true)
+    measure(&cache, item, true)
         .map_err(|e| io::Error::other(format!("Mungkin terhapus sebagian: {e}")))
 }
 
@@ -400,7 +652,9 @@ fn run(action: Action, home: &Path) -> io::Result<()> {
         let size = row
             .size
             .map_or_else(|| "-".into(), |n| format!("{n} bytes"));
-        if row.status == Status::Ready {
+        if row.status == Status::Ready && needs_check(item) {
+            println!("{}: {size} | Cek dulu (pilih lewat menu)", item.id);
+        } else if row.status == Status::Ready {
             ready.push((item, row));
             println!("{}: {size} | Siap", item.id);
         } else {
@@ -408,6 +662,7 @@ fn run(action: Action, home: &Path) -> io::Result<()> {
             println!("{}: {size} | Dilewati: {}", item.id, row.detail(item));
         }
     }
+    print!("{}", drive_summary(home, &rows));
     if ready.is_empty() {
         println!("Tidak ada cache yang siap dibersihkan.");
     } else if delete {
@@ -425,7 +680,10 @@ fn run(action: Action, home: &Path) -> io::Result<()> {
         }
         for (item, row) in ready {
             match clean_item(home, item, row) {
-                Ok(bytes) => println!("{}: {bytes} bytes dihapus", item.id),
+                Ok((bytes, 0)) => println!("{}: {bytes} bytes dihapus", item.id),
+                Ok((bytes, skipped)) => {
+                    println!("{}: {bytes} bytes dihapus, {skipped} dilewati", item.id)
+                }
                 Err(error) => {
                     eprintln!("{}: {error}", item.id);
                     errors = true;
@@ -560,7 +818,7 @@ mod tests {
         let err = clean_item(&root, &active, &row).unwrap_err();
         assert!(err.to_string().contains("berjalan"));
         assert_eq!(fs::read(&file).unwrap(), b"new");
-        assert_eq!(clean_item(&root, &item, &row).unwrap(), 3);
+        assert_eq!(clean_item(&root, &item, &row).unwrap(), (3, 0));
         assert!(!file.exists());
         fs::remove_dir(cache).unwrap();
         fs::remove_dir(root).unwrap();
@@ -621,10 +879,202 @@ mod tests {
                 relative: item.relative,
                 process: "broom-test-no-such-process.exe",
             };
-            assert_eq!(clean_item(&home, &fixture, &ready[index]).unwrap(), 5);
+            assert_eq!(clean_item(&home, &fixture, &ready[index]).unwrap(), (5, 0));
             assert_eq!(fs::read(&keep).unwrap(), b"keep");
             assert!(!cache.join("compiled").exists());
         }
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn temp_sweep_keeps_recent_locked_and_linked_files() {
+        use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+        let root = env::temp_dir().join(format!("broom-sweep-{}", std::process::id()));
+        let cache = root.join("cache");
+        let outside = root.join("outside");
+        fs::create_dir_all(cache.join("nested")).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86400);
+        let times = fs::FileTimes::new().set_modified(past).set_created(past);
+        let aged = |path: &Path| {
+            fs::write(path, b"old").unwrap();
+            let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_times(times).unwrap();
+        };
+        let old = cache.join("nested").join("old");
+        let locked = cache.join("locked");
+        let kept = outside.join("keep");
+        aged(&old);
+        aged(&locked);
+        aged(&kept);
+        let recent = cache.join("recent");
+        fs::write(&recent, b"new").unwrap();
+        let junction = cache.join("link");
+        let output = Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let holder = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&locked)
+            .unwrap();
+        let handles = Cache::open(&root, "cache").unwrap();
+        assert_eq!(handles.sweep(false, false).unwrap(), (6, 1));
+        assert!(old.exists());
+        assert_eq!(handles.sweep(false, true).unwrap(), (3, 2));
+        assert!(!old.exists());
+        assert!(locked.exists() && recent.exists() && kept.exists());
+        drop(holder);
+        drop(handles);
+        fs::remove_dir(junction).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn thumbnail_sweep_removes_only_thumbnail_databases() {
+        let root = env::temp_dir().join(format!("broom-thumbs-{}", std::process::id()));
+        let cache = root.join("cache");
+        fs::create_dir_all(cache.join("sub")).unwrap();
+        let thumbs = cache.join("thumbcache_96.db");
+        let icons = cache.join("iconcache_96.db");
+        let nested = cache.join("sub").join("thumbcache_1.db");
+        for file in [&thumbs, &icons, &nested] {
+            fs::write(file, b"db").unwrap();
+        }
+        let handles = Cache::open(&root, "cache").unwrap();
+        assert_eq!(handles.sweep(true, true).unwrap(), (2, 0));
+        assert!(!thumbs.exists() && icons.exists() && nested.exists());
+        drop(handles);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // Backdates a file or directory.
+    #[cfg(windows)]
+    fn set_age(path: &Path, created_days: u64, modified_days: u64) {
+        use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+        let ago =
+            |days| std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86400);
+        let times = fs::FileTimes::new()
+            .set_created(ago(created_days))
+            .set_modified(ago(modified_days));
+        // FILE_FLAG_BACKUP_SEMANTICS is required to open a directory.
+        let handle = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(0x0200_0000)
+            .open(path)
+            .unwrap();
+        handle.set_times(times).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn temporary_locations_apply_their_own_rule_from_scan_to_cleanup() {
+        let home = env::temp_dir().join(format!("broom-rules-{}", std::process::id()));
+        fs::create_dir(&home).unwrap();
+        for id in ["temp", "crash-dumps", "thumbnails"] {
+            let index = ITEMS.iter().position(|item| item.id == id).unwrap();
+            let item = &ITEMS[index];
+            let folder = home.join(item.relative);
+            fs::create_dir_all(&folder).unwrap();
+            let old = folder.join("old.bin");
+            let new = folder.join("new.bin");
+            let thumbs = folder.join("thumbcache_32.db");
+            fs::write(&old, b"old").unwrap();
+            set_age(&old, 30, 30);
+            fs::write(&new, b"new!").unwrap();
+            fs::write(&thumbs, b"thumb").unwrap();
+            let rows = scan_with_processes(&home, &Ok(vec![]));
+            let expected = if id == "thumbnails" { 5 } else { 3 };
+            assert_eq!(rows[index].size, Some(expected), "{id}");
+            // A new file appearing after the scan must not block the cleanup.
+            fs::write(folder.join("late"), b"late").unwrap();
+            assert_eq!(
+                clean_item(&home, item, &rows[index]).unwrap(),
+                (expected, 0),
+                "{id}"
+            );
+            assert_eq!(old.exists(), id == "thumbnails", "{id}");
+            assert_eq!(thumbs.exists(), id != "thumbnails", "{id}");
+            assert!(new.exists() && folder.join("late").exists(), "{id}");
+            fs::remove_dir_all(folder).unwrap();
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn temp_sweep_needs_both_dates_old_and_prunes_only_old_empty_directories() {
+        let root = env::temp_dir().join(format!("broom-age-{}", std::process::id()));
+        let cache = root.join("cache");
+        let old_dir = cache.join("old-dir");
+        let new_dir = cache.join("new-dir");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir(&new_dir).unwrap();
+        // Extracted files: old modification time, recent creation time.
+        let extracted = cache.join("extracted");
+        fs::write(&extracted, b"keep").unwrap();
+        set_age(&extracted, 1, 400);
+        let edited = cache.join("edited");
+        fs::write(&edited, b"keep").unwrap();
+        set_age(&edited, 400, 1);
+        let borderline = cache.join("six-days");
+        fs::write(&borderline, b"keep").unwrap();
+        set_age(&borderline, 6, 6);
+        let stale = old_dir.join("stale");
+        fs::write(&stale, b"old").unwrap();
+        set_age(&stale, 8, 8);
+        set_age(&old_dir, 30, 30);
+        let handles = Cache::open(&root, "cache").unwrap();
+        assert_eq!(handles.sweep(false, true).unwrap(), (3, 0));
+        assert!(extracted.exists() && edited.exists() && borderline.exists());
+        assert!(!old_dir.exists() && new_dir.exists());
+        drop(handles);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn temp_sweep_leaves_files_beyond_the_depth_limit() {
+        let root = env::temp_dir().join(format!("broom-sweep-deep-{}", std::process::id()));
+        let cache = root.join("cache");
+        let mut nested = cache.clone();
+        for _ in 0..=MAX_DEPTH {
+            nested.push("d");
+        }
+        fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("keep");
+        fs::write(&file, b"keep").unwrap();
+        set_age(&file, 30, 30);
+        let handles = Cache::open(&root, "cache").unwrap();
+        assert_eq!(handles.sweep(false, true).unwrap(), (0, 1));
+        assert!(file.exists());
+        drop(handles);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detail_lists_old_files_largest_first_without_deleting() {
+        let home = env::temp_dir().join(format!("broom-list-{}", std::process::id()));
+        let item = ITEMS.iter().find(|item| item.id == "temp").unwrap();
+        let folder = home.join(item.relative);
+        fs::create_dir_all(folder.join("sub")).unwrap();
+        for (name, data) in [("small", "1"), (r"sub\big", "12345")] {
+            fs::write(folder.join(name), data).unwrap();
+            set_age(&folder.join(name), 30, 30);
+        }
+        fs::write(folder.join("recent"), b"recent").unwrap();
+        let found = list_files(&home, item).unwrap();
+        let names: Vec<_> = found.iter().map(|file| file.name.as_str()).collect();
+        assert_eq!(names, [r"sub\big", "small"]);
+        assert_eq!((found[0].size, found[0].days), (5, 30));
+        assert!(folder.join("small").exists());
         fs::remove_dir_all(home).unwrap();
     }
 

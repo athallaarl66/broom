@@ -43,6 +43,12 @@ pub(super) const ITEMS: &[Item] = &[
         relative: ".cache/go-build",
         process: "go",
     },
+    Item {
+        id: "thumbnails",
+        label: "Thumbnail",
+        relative: ".cache/thumbnails",
+        process: "",
+    },
 ];
 
 unsafe extern "C" {
@@ -175,10 +181,21 @@ impl Cache {
     }
 
     pub(super) fn walk(&self, delete: bool) -> io::Result<u64> {
-        self.visit(&self.dir, delete, 0)
+        self.visit(&self.dir, delete, 0, &mut |_, _| {})
     }
 
-    fn visit(&self, dir: &File, delete: bool, depth: usize) -> io::Result<u64> {
+    // Visits the files a cleanup would delete, without deleting them.
+    pub(super) fn list(&self, seen: &mut dyn FnMut(&Path, &fs::Metadata)) -> io::Result<()> {
+        self.visit(&self.dir, false, 0, seen).map(|_| ())
+    }
+
+    fn visit(
+        &self,
+        dir: &File,
+        delete: bool,
+        depth: usize,
+        seen: &mut dyn FnMut(&Path, &fs::Metadata),
+    ) -> io::Result<u64> {
         if depth > MAX_DEPTH {
             return Err(io::Error::other("Folder cache terlalu dalam"));
         }
@@ -192,12 +209,13 @@ impl Cache {
             }
             if meta.is_dir() {
                 let child = self.child(&path)?;
-                size = size.saturating_add(self.visit(&child, delete, depth + 1)?);
+                size = size.saturating_add(self.visit(&child, delete, depth + 1, seen)?);
                 if delete {
                     fs::remove_dir(path)?;
                 }
             } else if meta.is_file() && meta.nlink() == 1 {
                 size = size.saturating_add(meta.len());
+                seen(&path, &meta);
                 if delete {
                     fs::remove_file(path)?;
                 }

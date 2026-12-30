@@ -33,7 +33,7 @@ def exercise(home):
     keep.write_bytes(b"keep")
     master, slave = pty.openpty()
     try:
-        termios.tcsetwinsize(slave, (16, 48))
+        termios.tcsetwinsize(slave, (17, 48))
         original = termios.tcgetattr(slave)
         proc = subprocess.Popen(
             ["./target/release/broom"],

@@ -4,18 +4,19 @@ Broom is the Windows and Linux version of [Sapu](https://github.com/wafieabiyya/
 Wafie Abiyya created Sapu for macOS; Athalla Arli created Broom for Windows and Linux.
 Sapu's original copyright notice and MIT license are preserved in [LICENSE](LICENSE).
 
-Broom scans ten local caches on Windows and six on Linux, and asks before
-deleting their contents. It uses
+Broom scans 15 locations on Windows and seven on Linux: app and developer
+caches, temporary files, crash dumps, thumbnails and, on Windows, the Recycle
+Bin on C: and D:. It asks before deleting anything. It uses
 the Rust standard library and native OS APIs, with no third-party crates or
 network requests. The original Go version of Sapu runs on macOS and has a
 different feature set.
 
 ## Portable installation
 
-Broom is portable. When a release is available, open this repository's
-**Releases** page and download the archive for your computer. Extract the
-entire archive, including `LICENSE`. You do not need Rust to run a prebuilt
-binary. No GitHub release is available yet.
+Broom is portable. Open this repository's
+[Releases](https://github.com/athallaarl66/broom/releases) page and download the
+archive for your computer. Extract the entire archive, including `LICENSE`. You
+do not need Rust to run a prebuilt binary.
 
 On Windows x64:
 
@@ -83,7 +84,7 @@ destination folder, run `chmod +x ./broom` if needed, then `./broom scan`.
 ## Interactive menu
 
 Run without arguments in an interactive ANSI terminal at least 48 columns wide.
-The minimum height is 20 rows on Windows and 16 on Linux. Nothing starts
+The minimum height is 27 rows on Windows and 17 on Linux. Nothing starts
 selected. Only `Siap` rows are selectable.
 
 | Status | Meaning |
@@ -111,7 +112,13 @@ Append `scan` or `clean --dry-run` to the binary path to see sizes and status
 without deleting files. Both commands omit missing folders.
 
 `clean` requires interactive input and output. Typing `yes` confirms permanent
-deletion for **all ready caches**. Use the menu to choose individual caches.
+deletion for **all ready caches**. It leaves out Temp, crash dumps and the Recycle Bins,
+which you can only clean from the menu.
+
+On Windows the menu shows free space and reclaimable size for C: and D:. Press D
+to list the largest files that would be deleted from the highlighted row. Rows
+marked `Cek dulu` may hold something you still need: A does not select them, and
+deleting them requires typing `hapus` instead of `yes`.
 
 ## What Broom checks
 
@@ -131,6 +138,19 @@ overrides. Keep the npm cache if you need offline installs.
 | Edge JS code cache | `AppData\Local\Microsoft\Edge\User Data\Default\Code Cache\js` | Not supported | `msedge.exe` |
 | Brave | `AppData\Local\BraveSoftware\Brave-Browser\User Data\Default\Cache\Cache_Data` | Not supported | `brave.exe` |
 | Brave JS code cache | `AppData\Local\BraveSoftware\Brave-Browser\User Data\Default\Code Cache\js` | Not supported | `brave.exe` |
+| Temp | `AppData\Local\Temp` | Not supported | None |
+| Crash dumps | `AppData\Local\CrashDumps` | Not supported | None |
+| Thumbnails | `AppData\Local\Microsoft\Windows\Explorer` | `.cache/thumbnails` | None |
+| Recycle Bin C: | `C:\$Recycle.Bin` | Not supported | None |
+| Recycle Bin D: | `D:\$Recycle.Bin` | Not supported | None |
+
+On Windows, Temp, crash dumps and thumbnails follow different rules because
+other programs keep using those folders:
+
+- Temp and crash dumps: only files created and modified more than 7 days ago.
+- Thumbnails: only `thumbcache_*.db` files, at any age.
+- Files in use and links are left in place and counted as skipped.
+- The size is not rechecked before deletion.
 
 The JS code caches contain compiled scripts. Sites may load more slowly while
 the browser rebuilds them. Broom does not target browser profile data such as
@@ -158,7 +178,7 @@ changes after the last check.
   `$HOME`. Broom rejects symbolic links along the path or inside a cache,
   entries owned by another user, hard-linked files and special files.
 
-On both platforms, Broom stops processing a cache on an access error or beyond
+Except for the three Windows locations above, Broom stops processing a cache on an access error or beyond
 64 directory levels below the cache root. It cannot restore files already
 deleted. On low-end machines, scans can take longer when caches contain many
 files. No minimum RAM requirement has been established.

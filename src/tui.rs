@@ -1,4 +1,7 @@
-use super::{ITEMS, Row, Status, WARNING, clean_item, scan};
+use super::{
+    Found, ITEMS, Row, Status, WARNING, clean_item, drive_summary, is_bin, list_files, needs_check,
+    scan,
+};
 use std::fmt::Write as FmtWrite;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
@@ -105,7 +108,9 @@ impl Selection {
     }
 
     fn select_all(&mut self) {
-        self.selected.clone_from(&self.available);
+        for (index, selected) in self.selected.iter_mut().enumerate() {
+            *selected = self.available[index] && !ITEMS.get(index).is_some_and(needs_check);
+        }
     }
 
     fn clear(&mut self) {
@@ -128,7 +133,7 @@ fn selected_total(rows: &[Row], selection: &Selection) -> u64 {
         .fold(0, u64::saturating_add)
 }
 
-fn size_label(bytes: u64) -> String {
+pub(super) fn size_label(bytes: u64) -> String {
     if bytes < 1024 {
         return format!("{bytes} B");
     }
@@ -157,24 +162,60 @@ fn clipped(text: &str, limit: usize) -> String {
         .collect()
 }
 
+const CYAN: &str = "\x1b[1;36m";
+const DIM: &str = "\x1b[2m";
+const RESET: &str = "\x1b[0m";
+const BANNER: [&str; 4] = [
+    r"   ___ ___  ___  ___  __  __",
+    r"  | _ ) _ \/ _ \/ _ \|  \/  |",
+    r"  | _ \   / (_) | (_) | |\/| |",
+    r"  |___/_|_\\___/ \___/|_|  |_|",
+];
+
+// A full-width separator line.
+fn rule(width: usize) -> String {
+    format!("  {DIM}{}{RESET}\n", "-".repeat(width.min(72) - 4))
+}
+
 fn render(
     rows: &[Row],
     selection: &Selection,
     cursor: usize,
     notice: &str,
     dimensions: (usize, usize),
+    drives: &str,
 ) -> String {
     let (width, height) = dimensions;
-    let roomy = height >= ITEMS.len() + 15;
+    // Lines used without the banner and the separators.
+    let base = ITEMS.len() + 9 + drives.lines().count();
+    let banner = height >= base + 4;
+    let roomy = height >= base + if banner { 6 } else { 3 };
     let name_width = (width - 37).min(24);
+    // Wide terminals also get a bar comparing each size with the largest one.
+    let bars = width >= 64;
+    let largest = rows.iter().filter_map(|row| row.size).max().unwrap_or(0);
     let os = if cfg!(windows) { "Windows" } else { "Linux" };
-    let mut screen = format!("  \x1b[1;36mBROOM\x1b[0m   Cache {os}   /   Offline\n");
+    let rule = rule(width);
+    let info = if width >= 60 {
+        format!("   Cache {os} / Offline")
+    } else {
+        String::new()
+    };
+    let mut screen = if banner {
+        format!(
+            "{CYAN}{}{RESET}{info}\n{CYAN}{}{RESET}\n{CYAN}{}{RESET}\n{CYAN}{}{RESET}\n",
+            BANNER[0], BANNER[1], BANNER[2], BANNER[3]
+        )
+    } else {
+        format!("  {CYAN}=<<< BROOM >>>={RESET}   Cache {os} / Offline\n")
+    };
+    screen.push_str(drives);
     if roomy {
-        screen.push('\n');
+        screen.push_str(&rule);
     }
     let _ = writeln!(
         screen,
-        "        {:<name_width$} {:>11}   Status",
+        "  {DIM}      {:<name_width$} {:>11}   Status{RESET}",
         "Cache", "Ukuran"
     );
     for (index, (item, row)) in ITEMS.iter().zip(rows).enumerate() {
@@ -188,6 +229,7 @@ fn render(
         };
         let size = row.size.map(size_label).unwrap_or_else(|| "-".into());
         let status = match row.status {
+            Status::Ready if needs_check(item) => "Cek dulu",
             Status::Ready => "Siap",
             Status::Empty => "Kosong",
             Status::Missing => "Tidak ada",
@@ -195,17 +237,32 @@ fn render(
             Status::Unknown => "Cek gagal",
             Status::Unreadable(_) => "Terblokir",
         };
-        if index == cursor {
-            screen.push_str("\x1b[7m");
-        }
+        let color = match row.status {
+            Status::Ready if needs_check(item) => "\x1b[33m",
+            Status::Ready => "\x1b[32m",
+            Status::Empty | Status::Missing => DIM,
+            _ => "\x1b[31m",
+        };
+        let bar = match row.size {
+            Some(size) if bars && size > 0 => {
+                "#".repeat(((size as f64 / largest as f64 * 10.0).ceil() as usize).min(10))
+            }
+            _ => String::new(),
+        };
+        // The focused row is inverted as a whole, so it carries no status color.
+        let (start, color, end) = if index == cursor {
+            ("\x1b[7m", "", "")
+        } else {
+            ("", color, RESET)
+        };
         let _ = writeln!(
             screen,
-            "  {focus} {mark} {:<name_width$} {size:>11}   {status:<11}\x1b[0m",
+            "{start}  {focus} {mark} {:<name_width$} {size:>11}   {color}{status:<11}{end}{bar}{RESET}",
             item.label
         );
     }
     if roomy {
-        screen.push('\n');
+        screen.push_str(&rule);
     }
     let _ = writeln!(
         screen,
@@ -213,12 +270,11 @@ fn render(
         selection.indices().len(),
         size_label(selected_total(rows, selection))
     );
-    if roomy {
-        screen.push('\n');
-    }
     let detail = rows[cursor].detail(&ITEMS[cursor]);
     let _ = writeln!(screen, "  {}", clipped(&detail, width - 3));
-    let prefix = if cfg!(windows) {
+    let prefix = if is_bin(&ITEMS[cursor]) {
+        ""
+    } else if cfg!(windows) {
         "%USERPROFILE%\\"
     } else {
         "~/"
@@ -248,10 +304,51 @@ fn render(
     };
     let _ = writeln!(screen, "  {}", clipped(tip, width - 3));
     if roomy {
-        screen.push('\n');
+        screen.push_str(&rule);
     }
-    screen.push_str("  \x1b[1mAtas/Bawah\x1b[0m pindah  \x1b[1mSpasi\x1b[0m pilih  \x1b[1mEnter tinjau\x1b[0m\n");
-    screen.push_str("  \x1b[1mA\x1b[0m semua siap  \x1b[1mN\x1b[0m kosongkan  \x1b[1mR\x1b[0m pindai  \x1b[1mQ\x1b[0m keluar");
+    screen.push_str(
+        "  \x1b[1mAtas/Bawah\x1b[0m pindah  \x1b[1mSpasi\x1b[0m pilih  \x1b[1mD\x1b[0m detail\n",
+    );
+    screen.push_str("  \x1b[1mEnter tinjau\x1b[0m  \x1b[1mA\x1b[0m aman  \x1b[1mN\x1b[0m kosong  \x1b[1mR\x1b[0m ulang  \x1b[1mQ\x1b[0m");
+    screen
+}
+
+// The word typed to delete. Anything marked "Cek dulu" needs the stronger one.
+fn confirm_word(selection: &Selection) -> &'static str {
+    if selection.indices().iter().any(|&i| needs_check(&ITEMS[i])) {
+        "hapus"
+    } else {
+        "yes"
+    }
+}
+
+fn files_screen(index: usize, found: &[Found], size: u64, dimensions: (usize, usize)) -> String {
+    let (width, height) = dimensions;
+    let item = &ITEMS[index];
+    let mut screen = format!("  {CYAN}Detail {}{RESET}\n{}", item.label, rule(width));
+    if is_bin(item) {
+        let _ = writeln!(screen, "  Total: {}", size_label(size));
+        screen.push_str("  Berisi file yang pernah kamu hapus.\n");
+        screen.push_str("  Buka Recycle Bin di Explorer untuk cek.\n");
+    } else {
+        let total = found.iter().map(|f| f.size).fold(0, u64::saturating_add);
+        let _ = writeln!(
+            screen,
+            "  {} file, {} akan dihapus. Terbesar:\n",
+            found.len(),
+            size_label(total)
+        );
+        for file in found.iter().take(height.saturating_sub(8).min(15)) {
+            let line = format!(
+                "{:>9} {:>4} hr  {}",
+                size_label(file.size),
+                file.days,
+                file.name
+            );
+            let _ = writeln!(screen, "  {}", clipped(&line, width - 3));
+        }
+    }
+    screen.push_str("\n  Tekan tombol apa saja untuk kembali.");
     screen
 }
 
@@ -263,7 +360,7 @@ fn draw(screen: &str) -> io::Result<()> {
 
 fn review(rows: &[Row], selection: &Selection, answer: &str) -> String {
     let selected = selection.indices();
-    let mut screen = String::from("  \x1b[1mTinjau penghapusan\x1b[0m\n\n");
+    let mut screen = format!("  {CYAN}Tinjau penghapusan{RESET}\n{}", rule(48));
     for &i in &selected {
         let _ = writeln!(
             screen,
@@ -281,9 +378,13 @@ fn review(rows: &[Row], selection: &Selection, answer: &str) -> String {
     if selected.iter().any(|&i| ITEMS[i].id == "npm") {
         screen.push_str("  Instal ulang npm mungkin perlu internet.\n");
     }
+    let word = confirm_word(selection);
+    if word == "hapus" {
+        screen.push_str("  Ada yang perlu dicek. Lihat dengan D.\n");
+    }
     let _ = write!(
         screen,
-        "\n  Ketik yes lalu Enter. Esc untuk batal.\n  > {answer}"
+        "\n  Ketik {word} lalu Enter. Esc untuk batal.\n  > {answer}"
     );
     screen
 }
@@ -292,7 +393,7 @@ fn confirm(console: &Console, rows: &[Row], selection: &Selection) -> io::Result
     let mut answer = String::new();
     loop {
         let (width, height) = console.dimensions()?;
-        if width < 48 || height < ITEMS.len() + 10 {
+        if width < 48 || height < min_height() {
             return Ok(false);
         }
         draw(&review(rows, selection, &answer))?;
@@ -301,7 +402,7 @@ fn confirm(console: &Console, rows: &[Row], selection: &Selection) -> io::Result
             return Ok(false);
         }
         match input {
-            13 => return Ok(answer == "yes"),
+            13 => return Ok(answer == confirm_word(selection)),
             8 => {
                 answer.pop();
             }
@@ -312,12 +413,15 @@ fn confirm(console: &Console, rows: &[Row], selection: &Selection) -> io::Result
 }
 
 fn cleanup(home: &Path, rows: &[Row], selected: &[usize], width: usize) -> io::Result<bool> {
-    let mut results = String::from("  \x1b[1mHasil pembersihan\x1b[0m\n\n");
+    let mut results = format!("  {CYAN}Hasil pembersihan{RESET}\n{}", rule(48));
     for &i in selected {
         let item = &ITEMS[i];
         draw(&format!("{results}  Memeriksa {}...", item.label))?;
         let message = match clean_item(home, item, &rows[i]) {
-            Ok(bytes) => format!("{} dihapus", size_label(bytes)),
+            Ok((bytes, 0)) => format!("{} dihapus", size_label(bytes)),
+            Ok((bytes, skipped)) => {
+                format!("{} dihapus, {skipped} dilewati", size_label(bytes))
+            }
             Err(error) => error.to_string(),
         };
         let _ = writeln!(
@@ -338,6 +442,11 @@ fn cleanup(home: &Path, rows: &[Row], selected: &[usize], width: usize) -> io::R
     }
 }
 
+// Windows adds two lines for the C: and D: summary.
+fn min_height() -> usize {
+    ITEMS.len() + if cfg!(windows) { 12 } else { 10 }
+}
+
 pub(super) fn menu(home: &Path) -> io::Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::other(
@@ -347,6 +456,7 @@ pub(super) fn menu(home: &Path) -> io::Result<()> {
     let console = Console::open()?;
     draw("  Memindai cache lokal...")?;
     let mut rows = scan(home);
+    let mut drives = drive_summary(home, &rows);
     let mut selection =
         Selection::new(rows.iter().map(|row| row.status == Status::Ready).collect());
     let mut cursor = selection
@@ -357,17 +467,19 @@ pub(super) fn menu(home: &Path) -> io::Result<()> {
     let mut notice = "";
     loop {
         let dimensions = console.dimensions()?;
-        if dimensions.0 < 48 || dimensions.1 < ITEMS.len() + 10 {
+        if dimensions.0 < 48 || dimensions.1 < min_height() {
             draw(&format!(
                 "  Perbesar terminal ke 48x{}.\n  Enter ulang   Q keluar",
-                ITEMS.len() + 10
+                min_height()
             ))?;
             if matches!(key()?, 113 | 81 | 27) {
                 break;
             }
             continue;
         }
-        draw(&render(&rows, &selection, cursor, notice, dimensions))?;
+        draw(&render(
+            &rows, &selection, cursor, notice, dimensions, &drives,
+        ))?;
         notice = "";
         match key()? {
             0x148 => cursor = cursor.saturating_sub(1),
@@ -378,6 +490,22 @@ pub(super) fn menu(home: &Path) -> io::Result<()> {
             32 => selection.toggle(cursor),
             97 | 65 => selection.select_all(),
             110 | 78 => selection.clear(),
+            100 | 68 => {
+                let found = if is_bin(&ITEMS[cursor]) {
+                    Ok(Vec::new())
+                } else {
+                    draw("  Membaca daftar file...")?;
+                    list_files(home, &ITEMS[cursor])
+                };
+                match found {
+                    Ok(found) => {
+                        let size = rows[cursor].size.unwrap_or_default();
+                        draw(&files_screen(cursor, &found, size, dimensions))?;
+                        key()?;
+                    }
+                    Err(_) => notice = "Detail tidak bisa dibaca.",
+                }
+            }
             113 | 81 | 27 => break,
             input @ (114 | 82 | 13) => {
                 if input == 13 {
@@ -396,6 +524,7 @@ pub(super) fn menu(home: &Path) -> io::Result<()> {
                 }
                 draw("  Memindai cache lokal...")?;
                 rows = scan(home);
+                drives = drive_summary(home, &rows);
                 selection =
                     Selection::new(rows.iter().map(|row| row.status == Status::Ready).collect());
                 notice = "Pemindaian selesai. Pilihan dikosongkan.";
@@ -411,6 +540,38 @@ pub(super) fn menu(home: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::scan_with_processes;
+
+    // Drops ANSI color sequences.
+    fn plain(line: &str) -> String {
+        let mut parts = line.split('\x1b');
+        let mut text = parts.next().unwrap_or_default().to_owned();
+        for part in parts {
+            text.push_str(part.split_once('m').map_or("", |(_, rest)| rest));
+        }
+        text
+    }
+
+    #[test]
+    fn menu_never_scrolls_at_any_supported_height() {
+        let rows: Vec<Row> = ITEMS
+            .iter()
+            .map(|_| Row {
+                size: Some(u64::MAX),
+                status: Status::Ready,
+            })
+            .collect();
+        let selection = Selection::new(vec![true; ITEMS.len()]);
+        let drives = "  C [########] 1 B sisa\n  D [--------] 1 B sisa\n";
+        for height in ITEMS.len() + 12..60 {
+            for width in [48, 80, 200] {
+                let screen = render(&rows, &selection, 0, "", (width, height), drives);
+                assert!(screen.lines().count() <= height, "{width}x{height}");
+                for line in screen.lines() {
+                    assert!(plain(line).len() < width, "{width}: {line}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn selection_starts_empty_and_toggles_only_available_items() {
@@ -465,7 +626,7 @@ mod tests {
             .collect();
         let mut selection = Selection::new(vec![true; ITEMS.len()]);
         selection.toggle(0);
-        let screen = render(&rows, &selection, 0, "", (80, 24));
+        let screen = render(&rows, &selection, 0, "", (80, ITEMS.len() + 10), "");
         assert!(screen.contains("[x]"));
         assert!(screen.contains("Chrome"));
         assert!(screen.contains("1.0 KB"));
@@ -475,7 +636,7 @@ mod tests {
         assert!(screen.contains("Cache Linux") && screen.contains("~/.cache/google-chrome/"));
         assert!(screen.contains("permanen"));
         assert!(screen.contains("Enter tinjau"));
-        assert!(screen.lines().count() <= 23);
+        assert!(screen.lines().count() < ITEMS.len() + 10);
     }
 
     #[test]
@@ -490,7 +651,7 @@ mod tests {
         let mut selection = Selection::new(vec![true; ITEMS.len()]);
         selection.select_all();
         let min_height = ITEMS.len() + 10;
-        let menu = render(&rows, &selection, 0, "", (48, min_height));
+        let menu = render(&rows, &selection, 0, "", (48, min_height), "");
         let review = review(&rows, &selection, "yes");
         #[cfg(windows)]
         assert!(menu.contains(r"User Data\Default\Cache\Cache_Data"));
@@ -502,11 +663,7 @@ mod tests {
         for frame in [menu, review] {
             assert!(frame.lines().count() < min_height);
             for line in frame.lines() {
-                let visible = line
-                    .replace("\x1b[0m", "")
-                    .replace("\x1b[7m", "")
-                    .replace("\x1b[1;36m", "")
-                    .replace("\x1b[1m", "");
+                let visible = plain(line);
                 assert!(visible.len() < 48, "{visible}");
             }
         }
@@ -523,13 +680,9 @@ mod tests {
             .collect();
         let selection = Selection::new(vec![true; ITEMS.len()]);
         for (cursor, item) in ITEMS.iter().enumerate() {
-            let screen = render(&rows, &selection, cursor, "", (48, ITEMS.len() + 10));
+            let screen = render(&rows, &selection, cursor, "", (48, ITEMS.len() + 10), "");
             for line in screen.lines() {
-                let visible = line
-                    .replace("\x1b[0m", "")
-                    .replace("\x1b[7m", "")
-                    .replace("\x1b[1;36m", "")
-                    .replace("\x1b[1m", "");
+                let visible = plain(line);
                 assert!(visible.len() < 48, "cache {}: {visible}", item.id);
             }
         }
